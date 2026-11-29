@@ -81,10 +81,10 @@ local function PP_UseNormalForLeftClick()
 	return none
 end
 local function PP_LeftSpell(nSpell, gSpell)
-    if not PallyPower.isForever or not gSpell then
-        return nSpell or gSpell
-    end
-    return gSpell
+	if PallyPower.isForever and not gSpell then
+		return nSpell
+	end
+	return gSpell
 end
 
 function PallyPower:UseNormalForLeftClick()
@@ -3755,8 +3755,9 @@ local function AuraRemember(unitID, name, exp, dur)
 	end
 	auraMemory[key] = {exp = exp, dur = dur}
 	-- Seal / Righteous Fury lengths (anything under an hour) are kept so a cast made while the
-	-- client hides the aura (battlegrounds) can still start a countdown.
-	if dur and dur > 0 and dur < 3600 and PallyPower.opt then
+	-- client hides the aura (battlegrounds) can still start a countdown. Only Forever needs them
+	-- saved: on TBC/Wrath the aura is readable, so writing these into the profile just pollutes it.
+	if PallyPower.isForever and dur and dur > 0 and dur < 3600 and PallyPower.opt then
 		PallyPower.opt.auraDurations = PallyPower.opt.auraDurations or {}
 		PallyPower.opt.auraDurations[name] = dur
 	end
@@ -4045,7 +4046,7 @@ function PallyPower:ButtonPreClick(button, mousebutton, down)
 		elseif not IsInRaid() or ((IsInRaid() and mousebutton == "RightButton")) then
 			unitid, spell, gspell = self:GetUnitAndSpellSmart(classid, mousebutton)
 			if mousebutton == "LeftButton" and not unitid then
-				print("Don't have a greater blessing to buff this assignment, use a right click instead.")
+				print("No eligible target for a Greater Blessing in this class - check range, assignments and Buff Duration. Right-click casts a normal blessing.")
 			end
 			if unitid then
 				if (self.isWrath and classid == 11) or (not self.isWrath and classid == 10) then

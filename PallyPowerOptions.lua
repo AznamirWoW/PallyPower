@@ -618,6 +618,7 @@ PallyPower.options = {
 						auto_duration = {
 							order = 3,
 							type = "toggle",
+							hidden = function() return not PallyPower.isForever end,
 							name = L["Buff Duration"],
 							desc = L["If this option is disabled then the Auto Buff Button will ignore buffs' duration, allowing buffs to be reapplied at will. If enabled it only buffs players who are missing a blessing or are about to lose it."],
 							get = function(info)
