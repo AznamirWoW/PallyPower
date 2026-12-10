@@ -314,7 +314,13 @@ function PallyPower:OnInitialize()
 	end
 	local h = _G["PallyPowerFrame"]
 	h:ClearAllPoints()
-	h:SetPoint("CENTER", "UIParent", "CENTER", self.opt.display.offsetX, self.opt.display.offsetY)
+	h:SetPoint(
+		self.opt.display.point or "CENTER",
+	    "UIParent",
+		self.opt.display.relativePoint or "CENTER",
+		self.opt.display.offsetX,
+		self.opt.display.offsetY
+	)
 
 	table.insert(UISpecialFrames, "PallyPowerBlessingsFrame")
 end
@@ -4211,8 +4217,6 @@ function PallyPower:ClickHandle(button, mousebutton)
 			if (self.opt.display.LockBuffBars) then
 				LOCK_ACTIONBAR = "1"
 			end
-			local h = _G["PallyPowerFrame"]
-			_, _, _, self.opt.display.offsetX, self.opt.display.offsetY = h:GetPoint()
 		else
 			if (self.opt.display.LockBuffBars) then
 				LOCK_ACTIONBAR = "0"
@@ -4227,14 +4231,21 @@ function PallyPower:DragStart()
 	-- Start dragging if not locked (the frame holds protected buttons, so it cannot be moved in combat)
 	if InCombatLockdown() then return end
 	if (not self.opt.display.frameLocked) then
-		_G["PallyPowerFrame"]:StartMoving()
-		PallyPowerFrame:SetClampedToScreen(true)
+		h = _G["PallyPowerFrame"]
+		h:StartMoving()
+		h:SetClampedToScreen(true)
 	end
 end
 
 function PallyPower:DragStop()
 	-- End dragging
-	_G["PallyPowerFrame"]:StopMovingOrSizing()
+	h = _G["PallyPowerFrame"]
+	h:StopMovingOrSizing()
+	local point, relativeTo, relativePoint, x, y = h:GetPoint(1)
+	self.opt.display.point = point
+    self.opt.display.relativePoint = relativePoint
+    self.opt.display.offsetX = x
+    self.opt.display.offsetY = y
 end
 
 -- Forever: Auto Buff button "Buff Duration" option (Options > Auto Buff Button). Unchecked (default) the
