@@ -216,7 +216,7 @@
 		</Layers>
 		<Scripts>
 			<PreClick>
-				PallyPower:AutoBuff(self, button);
+				PallyPower:AutoBuff(self, button, down);
 			</PreClick>
 			<PostClick>
 				PallyPower:AutoBuffClear(self, button);
