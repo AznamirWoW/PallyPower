@@ -30,7 +30,7 @@ local AceGUI = LibStub("AceGUI-3.0")
 local LUIDDM = LibStub("LibUIDropDownMenu-4.0")
 
 local LCD = (PallyPower.isVanilla and not PallyPower.isForever) and LibStub("LibClassicDurations", true)
-local UnitAura = LCD and LCD.UnitAuraWrapper or PPAPI.UnitAura or _G.UnitAura
+local UnitAura = PPAPI.UnitAura or _G.UnitAura
 
 local tinsert = table.insert
 local tremove = table.remove
@@ -87,6 +87,72 @@ local function PP_LeftSpell(nSpell, gSpell)
 	return gSpell
 end
 
+-- The buttons are registered for both the down and the up click, but the secure template casts on only one of
+-- them (see SecureActionButton_OnClick). A target must only be picked on that one.
+local function PP_IsCastPhase(button, down)
+	return (down and true or false) == (SecureActionButton_ShouldUseOnKeyDown(button) and true or false)
+end
+
+-- Can a cast started now go off? Returns false if not; otherwise true, plus the start of the current
+-- cooldown if the cast would wait behind it in the spell queue.
+local function PP_CastCanStart(spell)
+	if UnitCastingInfo("player") or select(2, C_Spell.IsSpellUsable(spell)) then return false end
+	local start, duration = GetSpellCooldown(spell)
+	local remaining = start and start > 0 and start + duration - GetTime() or 0
+	if remaining <= 0 then return true end
+	if remaining > (tonumber(GetCVar("SpellQueueWindow")) or 400) / 1000 then return false end
+	return true, start
+end
+
+-- Remember who the rotation just tried, so that the next click moves on even if this cast fails (line of
+-- sight) or the duration of the new blessing cannot be read.
+local function PP_NoteAttempt(self, unit, spell, now)
+	local canStart, queuedBehind = true, nil
+	if not self.isForever then canStart, queuedBehind = PP_CastCanStart(spell) end
+	if not canStart then return end
+	self.queuedAttempt = queuedBehind and {
+		name = unit.name, spell = spell, start = queuedBehind,
+		previousAt = self.AutoBuffedList[unit.name], previousUnit = self.PreviousAutoBuffedUnit
+	} or nil
+	self.AutoBuffedList[unit.name] = now
+	self.PreviousAutoBuffedUnit = unit
+end
+
+-- Call before picking a target. The spell queue holds one spell, so another click during the same cooldown
+-- replaces the cast that was queued. That cast never happened: forget the attempt, or its target is skipped.
+local function PP_DropReplacedAttempt(self)
+	local queued = self.queuedAttempt
+	if not queued then return end
+	self.queuedAttempt = nil
+	local start, duration = GetSpellCooldown(queued.spell)
+	if start == queued.start and start + duration > GetTime() then
+		self.AutoBuffedList[queued.name] = queued.previousAt
+		self.PreviousAutoBuffedUnit = queued.previousUnit
+	end
+end
+
+-- A unit that needs a blessing, as a candidate for the next cast. "tried" means that it already had its turn
+-- in this round (one global cooldown per player). Nil while a cast that may have landed is still too fresh to
+-- show up as a buff.
+local PP_RETRY_DELAY = 3
+local function PP_Candidate(self, unit, timeLeft, now, players, normal, greater)
+	local triedAt = not self.isForever and self.AutoBuffedList[unit.name] or 0
+	if now - triedAt < PP_RETRY_DELAY then return nil end
+	return {
+		unit = unit, timeLeft = timeLeft, normal = normal, greater = greater,
+		triedAt = triedAt, tried = now - triedAt < players * 1.65
+	}
+end
+
+-- Which of two candidates (or nil) goes first: one that was not tried yet, then the one with the least time
+-- left, then the one that has waited longest. Nobody can hold up the rotation and nobody is left out.
+local function PP_FirstCandidate(a, b)
+	if not a or not b then return a or b end
+	if a.tried ~= b.tried then return a.tried and b or a end
+	if not a.tried and a.timeLeft ~= b.timeLeft then return a.timeLeft < b.timeLeft and a or b end
+	return b.triedAt < a.triedAt and b or a
+end
+
 function PallyPower:UseNormalForLeftClick()
 	return PP_UseNormalForLeftClick()
 end
@@ -129,6 +195,12 @@ local party_units = {}
 local raid_units = {}
 local leaders = {}
 local roster = {}
+-- AllPallys entries are rebuilt from scratch by ScanSpells and SELF messages, the roster keeps the subgroup
+local function PP_RosterSubgroup(name)
+	for _, unit in ipairs(roster) do
+		if unit.name == name and unit.class == "PALADIN" then return unit.subgroup end
+	end
+end
 local raidmaintanks = {}
 local classmaintanks = {}
 local raidmainassists = {}
@@ -255,7 +327,8 @@ function PallyPower:OnInitialize()
 		end
 	)
 
-	if LCD then
+	-- Only paladins track blessings; other classes have no use for parsing the whole combat log.
+	if LCD and select(2, UnitClass("player")) == "PALADIN" then
 		LCD:Register("PallyPower")
 	end
 
@@ -349,7 +422,18 @@ function PallyPower:OnEnable()
 	self:RegisterEvent("CHANNEL_UI_UPDATE", "ReportChannels")
 	self:RegisterBucketEvent("SPELLS_CHANGED", 1, "SPELLS_CHANGED")
 	self:RegisterBucketEvent("PLAYER_ENTERING_WORLD", 2, "PLAYER_ENTERING_WORLD")
-	self:RegisterBucketEvent({"GROUP_ROSTER_UPDATE", "PLAYER_REGEN_ENABLED", "UNIT_PET", "UNIT_AURA"}, 1, "UpdateRoster")
+	if self.isForever then
+		self:RegisterBucketEvent({"GROUP_ROSTER_UPDATE", "PLAYER_REGEN_ENABLED", "UNIT_PET", "UNIT_AURA"}, 1, "UpdateRoster")
+	else
+		-- Somebody's auras change practically every second in a raid. That only needs a redraw, not a
+		-- rebuild of the roster and of every secure button.
+		self:RegisterBucketEvent({"GROUP_ROSTER_UPDATE", "PLAYER_REGEN_ENABLED", "UNIT_PET", "UNIT_NAME_UPDATE"}, 1, "UpdateRoster")
+		if isPally then
+			self:RegisterBucketEvent("UNIT_AURA", 1, "AurasChanged")
+			-- fires just before combat lockdown: refresh the in-combat target lists one last time
+			self:RegisterEvent("PLAYER_REGEN_DISABLED", "UpdateLayout")
+		end
+	end
 	self:RegisterBucketEvent({"GROUP_ROSTER_UPDATE"}, 1, "UpdateAllPallys")
 	if isPally then
 		self:ScheduleRepeatingTimer(self.ScanInventory, 60, self)
@@ -1503,6 +1587,7 @@ function PallyPower:ScanSpells()
 			end
 		end
 		self:SyncAdd(self.player)
+		RankInfo.subgroup = PP_RosterSubgroup(self.player)
 		AllPallys[self.player] = RankInfo
 		AllPallys[self.player].AuraInfo = {}
 		for i = 1, PALLYPOWER_MAXAURAS do -- find max ranks/talents for auaras
@@ -1964,7 +2049,7 @@ function PallyPower:ParseMessage(sender, msg)
 		-- are re-broadcast via separate NASSIGN messages. Wiping them here
 		-- caused the 'assignments reset on raid join' bug.
 		PallyPower_Assignments[sender] = {}
-		AllPallys[sender] = {}
+		AllPallys[sender] = {subgroup = PP_RosterSubgroup(sender)}
 		if not PallyPower_NormalAssignments[sender] then
 			PallyPower_NormalAssignments[sender] = {}
 		end
@@ -2264,8 +2349,34 @@ function PallyPower:GetClassID(class)
 	return -1
 end
 
+-- Phase Shift (Imp): a phased pet cannot be buffed
+local phasedPets = {}
+local function PP_IsPhased(unitid)
+	local name = GetSpellInfo(4511)
+	return name ~= nil and select(10, AuraUtil.FindAuraByName(name, unitid, "HELPFUL")) == 4511
+end
+
+-- Set when a unit was announced before the client had loaded its name or class
+local rosterIncomplete = false
+
+function PallyPower:AurasChanged(units)
+	local rebuild = rosterIncomplete
+	for unitid, phased in pairs(phasedPets) do
+		if units[unitid] and UnitExists(unitid) and PP_IsPhased(unitid) ~= phased then
+			rebuild = true
+		end
+	end
+	if rebuild then
+		self:UpdateRoster()
+	elseif not self.buttonUpdate then
+		-- otherwise the one-second timer already keeps the buttons current
+		self:ButtonsUpdate()
+	end
+end
+
 function PallyPower:UpdateRoster()
 	--self:Debug("UpdateRoster()")
+	rosterIncomplete = false
 	local units
 	for i = 1, PALLYPOWER_MAXCLASSES do
 		classlist[i] = 0
@@ -2279,6 +2390,7 @@ function PallyPower:UpdateRoster()
 	end
 	twipe(roster)
 	twipe(leaders)
+	twipe(phasedPets)
 	for _, unitid in pairs(units) do
 		if unitid and UnitExists(unitid) then
 			local tmp = {}
@@ -2298,25 +2410,25 @@ function PallyPower:UpdateRoster()
 					if  (unitType ~= "Pet") and (npcId == "510" or npcId == "19668" or npcId == "1863" or npcId == "26125" or npcId == "185317") then
 						tmp.class = false
 					else
-						local i = 1
-						local isPhased = false
-						local buffSpellId = select(10, UnitBuff(unitid, i))
-						while buffSpellId do
-							if (buffSpellId == 4511) then -- 4511: Phase Shift (Imp)
-								tmp.class = false
-								break
-							end
-							i = i + 1
-							buffSpellId = select(10, UnitBuff(unitid, i))
+						phasedPets[unitid] = PP_IsPhased(unitid)
+						if phasedPets[unitid] then
+							tmp.class = false
 						end
 					end
 				end
 			end
+			local n
 			if IsInRaid() and (not isPet) then
-				local n = select(3, unitid:find("(%d+)"))
+				n = select(3, unitid:find("(%d+)"))
 				tmp.name, tmp.rank, tmp.subgroup = GetRaidRosterInfo(n)
 				tmp.zone = select(7, GetRaidRosterInfo(n))
-				
+			end
+			if (ShowPets or not isPet) and (not tmp.name or tmp.name == UNKNOWNOBJECT or not pclass) then
+				rosterIncomplete = true
+			end
+			if not tmp.name then
+				tmp.class = nil
+			elseif IsInRaid() and (not isPet) then
 				if self.opt.hideHighGroups then
 					local maxPlayerCount = (select(5, GetInstanceInfo()))
 					if maxPlayerCount and (maxPlayerCount > 5) then
@@ -2730,7 +2842,8 @@ function PallyPower:UpdateLayout()
 			self:LayoutOathButton(cbNum, cButton, classIndex, true)
 			cButton:SetAttribute("type1", "macro")
 			cButton:SetAttribute("type2", "macro")
-			if (cButton:GetAttribute("macrotext1") == nil) then
+			-- In a raid macrotext1 still holds the last in-combat target here, so always rebuild the list
+			if IsInRaid() or (cButton:GetAttribute("macrotext1") == nil) then
 				if IsInRaid() then
 					PallyPower:ButtonPostClick(cButton, "LeftButton")
 				else
@@ -3044,7 +3157,7 @@ function PallyPower:PButtonPreClick(button, mousebutton, down)
 	local normalID, greaterID = self:GetSpellID(classID, unit.name)
 	local normal, greater = self:GetAssignableBlessings(classID, unit, normalID, greaterID)
 	self:NoteCastTarget(unit.unitid, normal, PP_LeftSpell(normal, greater))
-	left_spell = PP_LeftSpell(normal, greater)
+	local left_spell = PP_LeftSpell(normal, greater)
 	self:NoteCastTarget(unit.unitid, normal, left_spell)
 	button:SetAttribute("spell1", left_spell)
 	button:SetAttribute("spell2", normal)
@@ -3555,11 +3668,12 @@ function PallyPower:UpdateOathButtons()
 end
 
 function PallyPower:GetUnitAndSpellSmart(classid, mousebutton)
+	PP_DropReplacedAttempt(self)
 	local class = classes[classid]
 	local now = time()
 	-- Greater Blessings
 	if (mousebutton == "LeftButton") then
-		local minExpire, classMinExpire, classNeedsBuff, classMinUnitPenalty, classMinUnit, classMinSpell, classMaxSpell = 600, 600, true, 600, nil, nil, nil
+		local minExpire, classNeedsBuff, best = 600, true, nil
 		for _, unit in pairs(class) do
 			local spellID, gspellID = self:GetSpellID(classid, unit.name)
 			local spell = self.Spells[spellID]
@@ -3570,9 +3684,6 @@ function PallyPower:GetUnitAndSpellSmart(classid, mousebutton)
 				local nSpell, gSpell = self:CanBuffBlessing(spellID, gspellID, unit.unitid)
 				local recipients = #classes[classid]
 
-				if (self.AutoBuffedList[unit.name] and now - self.AutoBuffedList[unit.name] < recipients*1.65) then
-					penalty = PALLYPOWER_GREATERBLESSINGDURATION
-				end
 				if (self.PreviousAutoBuffedUnit and (unit.hasbuff and unit.hasbuff > minExpire) and unit.name == self.PreviousAutoBuffedUnit.name and GetNumGroupMembers() > 0) then
 					penalty = PALLYPOWER_GREATERBLESSINGDURATION
 				else
@@ -3614,24 +3725,17 @@ function PallyPower:GetUnitAndSpellSmart(classid, mousebutton)
 					penalty = 9999
 				end
 				-- Refresh any greater blessing under a 10 min duration
-				if ((not buffExpire or (buffExpire < classMinExpire) and buffExpire < PALLYPOWER_GREATERBLESSINGDURATION) and classMinExpire > 0) then
-					if (penalty < classMinUnitPenalty) then
-						classMinUnit = unit
-						classMinUnitPenalty = penalty
-					end
-					classMinSpell = nSpell
-					classMaxSpell = gSpell
-					classMinExpire = (buffExpire or 0)
+				local expire = buffExpire or 0
+				if gSpell and expire + penalty < minExpire and expire < PALLYPOWER_GREATERBLESSINGDURATION then
+					best = PP_FirstCandidate(best, PP_Candidate(self, unit, expire + penalty, now, #class, nSpell, gSpell))
 				end
 			elseif (UnitIsVisible(unit.unitid) == false and not UnitIsAFK(unit.unitid) and UnitIsConnected(unit.unitid)) and (IsInRaid() == false or #classes[classid] > 3) then
 				classNeedsBuff = false
 			end
 		end
-		-- Refresh any greater blessing under a 10 min duration
-		if (classMinUnit and classMinUnit.name and (classNeedsBuff or not self.opt.autobuff.waitforpeople) and classMinExpire + classMinUnitPenalty < minExpire and minExpire > 0) then
-			self.AutoBuffedList[classMinUnit.name] = now
-			self.PreviousAutoBuffedUnit = classMinUnit
-			return classMinUnit.unitid, classMinSpell, classMaxSpell
+		if best and (classNeedsBuff or not self.opt.autobuff.waitforpeople) then
+			PP_NoteAttempt(self, best.unit, best.greater, now)
+			return best.unit.unitid, best.normal, best.greater
 		end
 	-- Normal Blessings
 	elseif (mousebutton == "RightButton") then
@@ -3640,8 +3744,8 @@ function PallyPower:GetUnitAndSpellSmart(classid, mousebutton)
 			if fUnit then return fUnit, fN, fG end
 			return nil, "", ""
 		end
-		local minExpire = 240
-		for _, unit in pairs(class) do
+		local minExpire, best = 240, nil
+		for _, unit in ipairs(class) do
 			local spellID, gspellID = self:GetSpellID(classid, unit.name)
 			local spell = self.Spells[spellID]
 			local spell2 = self.GSpells[spellID]
@@ -3653,9 +3757,6 @@ function PallyPower:GetUnitAndSpellSmart(classid, mousebutton)
 				local nSpell, gSpell = self:CanBuffBlessing(spellID, gspellID, unit.unitid)
 				local recipients = #classes[classid]
 
-				if (self.AutoBuffedList[unit.name] and now - self.AutoBuffedList[unit.name] < recipients*1.65) then
-					penalty = PALLYPOWER_NORMALBLESSINGDURATION
-				end
 				if (self.PreviousAutoBuffedUnit and (unit.hasbuff and unit.hasbuff > minExpire) and unit.name == self.PreviousAutoBuffedUnit.name and GetNumGroupMembers() > 0) then
 					penalty = PALLYPOWER_NORMALBLESSINGDURATION
 				else
@@ -3725,12 +3826,15 @@ function PallyPower:GetUnitAndSpellSmart(classid, mousebutton)
 					end
 				end
 				-- Refresh any normal blessing under a 4 min duration
-				if ((not buffExpire or buffExpire + penalty < minExpire and buffExpire < PALLYPOWER_NORMALBLESSINGDURATION) and minExpire > 0 and not greaterBlessing) then
-					self.AutoBuffedList[unit.name] = now
-					self.PreviousAutoBuffedUnit = unit
-					return unit.unitid, nSpell, gSpell
+				local expire = buffExpire or 0
+				if nSpell and expire + penalty < minExpire and expire < PALLYPOWER_NORMALBLESSINGDURATION and not greaterBlessing then
+					best = PP_FirstCandidate(best, PP_Candidate(self, unit, expire + penalty, now, #class, nSpell, gSpell))
 				end
 			end
+		end
+		if best then
+			PP_NoteAttempt(self, best.unit, best.normal, now)
+			return best.unit.unitid, best.normal, best.greater
 		end
 	end
 	return nil, "", ""
@@ -3807,8 +3911,32 @@ function PallyPower:FindBuff(unitID, wanted, holdInCombat)
 	-- see holdInCombat). A blessing that is not listed then means "unknown", not "gone".
 	local restricted = C_Secrets and C_Secrets.ShouldAurasBeSecret and C_Secrets.ShouldAurasBeSecret()
 	local sawHidden = self.isForever and (restricted or PP_AurasHidden(unitID)) or false
+	-- Only Forever and the seal tracker (holdInCombat) read the aura memory
+	local useMemory = self.isForever or holdInCombat
+	if not self.isForever then
+		-- Look the blessings up by name: UnitBuff builds a table for every aura it returns, so walking all
+		-- buffs of a raid once a second produces megabytes of garbage. Forever needs the walk to see hidden auras.
+		for name, tag in pairs(wanted) do
+			local found, duration, expire, source, spellID, _
+			if name ~= "" then
+				found, _, _, _, duration, expire, source, _, _, spellID = AuraUtil.FindAuraByName(name, unitID, "HELPFUL")
+			end
+			if found then
+				if duration == 0 and LCD then
+					local lcdDuration, lcdExpire = LCD.GetAuraDurationByUnitDirect(unitID, spellID, source, name)
+					if lcdDuration then duration, expire = lcdDuration, lcdExpire end
+				end
+				local remaining = 0
+				if expire ~= 0 then
+					remaining = expire - GetTime()
+					if useMemory then AuraRemember(unitID, name, expire, duration) end
+				end
+				return name, remaining, duration, tag
+			end
+		end
+	end
 	local j = 1
-	local buffName = UnitBuff(unitID, j)
+	local buffName = self.isForever and UnitBuff(unitID, j) or nil
 	while buffName do
 		if buffName == PP_RESTRICTED_NAME then
 			sawHidden = true
@@ -3840,7 +3968,7 @@ function PallyPower:FindBuff(unitID, wanted, holdInCombat)
 				return name, m.exp - now, m.dur, tag
 			end
 		end
-	else
+	elseif useMemory then
 		for name in pairs(wanted) do
 			local key = AuraMemoryKey(unitID, name)
 			if auraMemory[key] then auraMemory[key] = nil end
@@ -4025,7 +4153,7 @@ function PallyPower:IsBuffActive(spellName, gspellName, unitID)
 end
 
 function PallyPower:ButtonPreClick(button, mousebutton, down)
-	if not down then return end
+	if down == nil or not PP_IsCastPhase(button, down) then return end
 	if InCombatLockdown() then return end
 	-- this should've been based on the spell, not a generic 'the user knows at least one greater blessing' check
 	--local forceNormal = (mousebutton == "LeftButton") and PP_UseNormalForLeftClick()
@@ -4117,8 +4245,10 @@ function PallyPower:ButtonPreClick(button, mousebutton, down)
 	end
 end
 
-function PallyPower:ButtonPostClick(button, mousebutton)
+function PallyPower:ButtonPostClick(button, mousebutton, down)
 	if InCombatLockdown() then return end
+	-- down is nil when UpdateLayout calls this to prepare the in-combat target list
+	if down ~= nil and not PP_IsCastPhase(button, down) then return end
 
 	if PP_UseNormalForLeftClick() then
 		button:SetAttribute("macrotext2", nil)
@@ -4167,25 +4297,33 @@ function PallyPower:ButtonPostClick(button, mousebutton)
 		if gSpell and numPlayers > 0 then
 			button:SetAttribute("spellName1", gSpell)
 			button:SetAttribute("step1", 1)
+			button:SetAttribute("pp-acts-on-down", PP_IsCastPhase(button, true))
 
 			button:Execute("unitNames = newtable([=[" .. strjoin("]=],[=[", unpack(targetNames)) .. "]=])\n")
 
 			button:WrapScript(button, "OnClick", [=[
 				if self:GetAttribute("pp-wheel-active") then return end
+				-- one physical click arrives as mouse-down and mouse-up: only step on the one that casts
+				if (down and true or false) ~= self:GetAttribute("pp-acts-on-down") then return end
 				local spellName = self:GetAttribute("spellName1")
 				local step = self:GetAttribute("step1")
+				local count = table.maxn(unitNames)
+				local gspellMacro
 
-				if step > table.maxn(unitNames) then
-					step = 1
-				end
-
-				if unitNames[step] and SecureCmdOptionParse("[@" .. unitNames[step] .. ",help,nodead]") then
-					local gspellMacro = "/cast %s %s"
+				-- next living player in the list
+				for i = 1, count do
+					if step > count then
+						step = 1
+					end
 					local targetName = "[@" .. unitNames[step] .. ",help,nodead]"
-					gspellMacro = format(gspellMacro, targetName, spellName)
-					self:SetAttribute("macrotext1", gspellMacro)
+					step = step + 1
+					if SecureCmdOptionParse(targetName) then
+						gspellMacro = "/cast " .. targetName .. " " .. spellName
+						break
+					end
 				end
-				self:SetAttribute("step1", step + 1)
+				self:SetAttribute("macrotext1", gspellMacro)
+				self:SetAttribute("step1", step)
 
 			]=])
 		end
@@ -4364,9 +4502,12 @@ function PallyPower:ForeverGreaterAutoBuffStep()
 	PP_ApplyAutoPick(self, PP_StepPick(self, pool, "Greater"))
 end
 
-function PallyPower:AutoBuff(button, mousebutton)
+function PallyPower:AutoBuff(button, mousebutton, down)
 	if InCombatLockdown() then return end
+	-- Forever handles the double click itself (see PP_StepPick)
+	if not self.isForever and down ~= nil and not PP_IsCastPhase(self.autoButton, down) then return end
 
+	PP_DropReplacedAttempt(self)
 	local now = time()
 	if self.isForever and (mousebutton == "RightButton" or mousebutton == "Hotkey1"
 		or ((mousebutton == "LeftButton" or mousebutton == "Hotkey2") and PP_UseNormalForLeftClick())) then
@@ -4376,9 +4517,9 @@ function PallyPower:AutoBuff(button, mousebutton)
 	local greater = (mousebutton == "LeftButton" or mousebutton == "Hotkey2") and not PP_UseNormalForLeftClick()
 	if greater then
 		-- Greater Blessings
-		local minExpire, minUnit, minSpell, maxSpell = 600, nil, nil, nil
+		local minExpire, best = 600, nil
 		for i = 1, PALLYPOWER_MAXCLASSES do
-			local classMinExpire, classNeedsBuff, classMinUnitPenalty, classMinUnit, classMinSpell, classMaxSpell = 600, true, 600, nil, nil, nil
+			local classNeedsBuff, classBest = true, nil
 			for j = 1, PALLYPOWER_MAXPERCLASS do
 				if (classes[i] and classes[i][j]) then
 					local unit = classes[i][j]
@@ -4389,11 +4530,6 @@ function PallyPower:AutoBuff(button, mousebutton)
 						local penalty = 0
 						local buffExpire, buffDuration, buffName = self:IsBuffActive(spell, gspell, unit.unitid)
 						local nSpell, gSpell = self:CanBuffBlessing(spellID, gspellID, unit.unitid)
-						local recipients = #classes[i]
-
-						if (self.AutoBuffedList[unit.name] and now - self.AutoBuffedList[unit.name] < recipients*1.65) then
-							penalty = PALLYPOWER_GREATERBLESSINGDURATION
-						end
 
 						if (self.PreviousAutoBuffedUnit and (unit.hasbuff and unit.hasbuff > minExpire) and unit.name == self.PreviousAutoBuffedUnit.name and GetNumGroupMembers() > 0) then
 							penalty = PALLYPOWER_GREATERBLESSINGDURATION
@@ -4428,32 +4564,24 @@ function PallyPower:AutoBuff(button, mousebutton)
 						end
 
 						-- Refresh any greater blessing under a 10 min duration
-						if ((not buffExpire or buffExpire < classMinExpire and buffExpire < PALLYPOWER_GREATERBLESSINGDURATION) and classMinExpire > 0) then
-							if (penalty < classMinUnitPenalty) then
-								classMinUnit = unit
-								classMinUnitPenalty = penalty
-							end
-
-							classMaxSpell = gSpell
-							classMinExpire = (buffExpire or 0)
+						local expire = buffExpire or 0
+						if gSpell and expire + penalty < minExpire and expire < PALLYPOWER_GREATERBLESSINGDURATION then
+							classBest = PP_FirstCandidate(classBest, PP_Candidate(self, unit, expire + penalty, now, #roster, nSpell, gSpell))
 						end
 					elseif (UnitIsVisible(unit.unitid) == false and not UnitIsAFK(unit.unitid) and UnitIsConnected(unit.unitid)) and (IsInRaid() == false or #classes[i] > 3) then
 						classNeedsBuff = false
 					end
 				end
 			end
-			if ((classNeedsBuff or not self.opt.autobuff.waitforpeople) and classMinExpire + classMinUnitPenalty < minExpire and minExpire > 0) then
-				minExpire = classMinExpire + classMinUnitPenalty
-				minUnit = classMinUnit
-				maxSpell = classMaxSpell
+			if classNeedsBuff or not self.opt.autobuff.waitforpeople then
+				best = PP_FirstCandidate(best, classBest)
 			end
 		end
-		if (minExpire < 600) then
-			local button = self.autoButton
+		if best then
+			local button, minUnit = self.autoButton, best.unit
 			button:SetAttribute("unit", minUnit.unitid)
-			button:SetAttribute("spell", maxSpell)
-			self.AutoBuffedList[minUnit.name] = now
-			self.PreviousAutoBuffedUnit = minUnit
+			button:SetAttribute("spell", best.greater)
+			PP_NoteAttempt(self, minUnit, best.greater, now)
 			C_Timer.After(
 				1.0,
 				function()
@@ -4468,7 +4596,7 @@ function PallyPower:AutoBuff(button, mousebutton)
 		end
 	else
 		-- Normal Blessings
-		local minExpire, minUnit, minSpell = 240, nil, nil
+		local minExpire, best = 240, nil
 		for _, unit in ipairs(roster) do
 			local spellID, gspellID = self:GetSpellID(self:GetClassID(unit.class), unit.name)
 			local spell = self.Spells[spellID]
@@ -4478,11 +4606,7 @@ function PallyPower:AutoBuff(button, mousebutton)
 				local penalty = 0
 				local buffExpire, buffDuration, buffName = self:IsBuffActive(spell, spell2, unit.unitid)
 				local nSpell, gSpell = self:CanBuffBlessing(spellID, gspellID, unit.unitid)
-				local recipients = #roster
 
-				if (self.AutoBuffedList[unit.name] and now - self.AutoBuffedList[unit.name] < recipients*1.65) then
-					penalty = PALLYPOWER_NORMALBLESSINGDURATION
-				end
 				if (self.PreviousAutoBuffedUnit and (unit.hasbuff and unit.hasbuff > minExpire) and unit.name == self.PreviousAutoBuffedUnit.name and GetNumGroupMembers() > 0) then
 					penalty = PALLYPOWER_NORMALBLESSINGDURATION
 				else
@@ -4521,19 +4645,17 @@ function PallyPower:AutoBuff(button, mousebutton)
 					end
 				end
 				-- Refresh any blessing under a 4 min duration
-				if ((not buffExpire or buffExpire + penalty < minExpire and buffExpire < PALLYPOWER_NORMALBLESSINGDURATION) and minExpire > 0) then
-					minExpire = (buffExpire or 0) + penalty
-					minUnit = unit
-					minSpell = nSpell
+				local expire = buffExpire or 0
+				if nSpell and expire + penalty < minExpire and expire < PALLYPOWER_NORMALBLESSINGDURATION then
+					best = PP_FirstCandidate(best, PP_Candidate(self, unit, expire + penalty, now, #roster, nSpell, gSpell))
 				end
 			end
 		end
-		if (minExpire < 240) then
-			local button = self.autoButton
+		if best then
+			local button, minUnit = self.autoButton, best.unit
 			button:SetAttribute("unit", minUnit.unitid)
-			button:SetAttribute("spell", minSpell)
-			self.AutoBuffedList[minUnit.name] = now
-			self.PreviousAutoBuffedUnit = minUnit
+			button:SetAttribute("spell", best.normal)
+			PP_NoteAttempt(self, minUnit, best.normal, now)
 			C_Timer.After(
 				1.0,
 				function()
@@ -5202,7 +5324,12 @@ function PallyPower:IsAuraActive(aura)
 		local sawHidden = self.isForever and PP_AurasHidden("player") or false
 		local mem = auraStateMemory[spell]
 		local j = 1
-		local buffName, _, _, _, _, buffExpire, castBy = UnitBuff("player", j)
+		local buffName, _, buffExpire, castBy
+		if self.isForever then
+			buffName, _, _, _, _, buffExpire, castBy = UnitBuff("player", j)
+		elseif spell then
+			buffName, _, _, _, _, buffExpire, castBy = AuraUtil.FindAuraByName(spell, "player", "HELPFUL")
+		end
 		while buffExpire do
 			if buffName == restricted then
 				sawHidden = true
